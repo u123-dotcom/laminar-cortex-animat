@@ -1,0 +1,4 @@
+animat_brain
+*.o
+*.out
+.DS_Store
