@@ -36,6 +36,15 @@ struct SpikeEvent {
     float current;
 };
 
+// Compact CA3/CA1 Hippocampal Episodic Memory Engram (~36 bytes each)
+struct EpisodicMemory {
+    float sensory[6] = {0, 0, 0, 0, 0, 0}; // Encoded thalamic channel intensities
+    uint8_t motor_pool = 0;                // Action pool that fired (0:FWD, 1:LEFT, 2:RIGHT)
+    float rpe = 0.0f;                      // Experienced dopamine RPE valence
+    float salience = 0.0f;                 // Priority weight for Sharp-Wave Ripple (SWR) replay
+    uint32_t replay_count = 0;
+};
+
 struct Chemistry {
     static constexpr float BASELINE_DA   = 0.50f;
     static constexpr float BASELINE_GABA = 0.15f;
@@ -66,13 +75,26 @@ public:
     static constexpr int WIDTH  = 22;
     static constexpr int HEIGHT = 14;
 
+    bool obstacles_enabled = true;
     int x = 11, y = 7;
     int dir = 0; // 0: Up, 1: Right, 2: Down, 3: Left
     int target_x = 4, target_y = 3;
 
     std::mt19937 rng;
 
-    explicit AnimatWorld(uint32_t seed = 1337) : rng(seed) { spawn_target(); }
+    explicit AnimatWorld(uint32_t seed = 1337, bool with_obstacles = true)
+        : obstacles_enabled(with_obstacles), rng(seed) {
+        spawn_target();
+    }
+
+    bool is_wall(int gx, int gy) const {
+        if (gx <= 0 || gx >= WIDTH - 1 || gy <= 0 || gy >= HEIGHT - 1) return true;
+        if (!obstacles_enabled) return false;
+        // Two interior cortical-navigation barriers (fully connected arena, zero dead ends)
+        if (gx == 6 && gy >= 3 && gy <= 6) return true;
+        if (gx == 15 && gy >= 7 && gy <= 10) return true;
+        return false;
+    }
 
     void spawn_target() {
         std::uniform_int_distribution<int> distX(2, WIDTH - 3);
@@ -80,7 +102,8 @@ public:
         do {
             target_x = distX(rng);
             target_y = distY(rng);
-        } while (std::abs(target_x - x) + std::abs(target_y - y) < 4);
+        } while (is_wall(target_x, target_y) ||
+                 (std::abs(target_x - x) + std::abs(target_y - y) < 4));
     }
 
     bool move_forward() {
@@ -90,9 +113,7 @@ public:
         else if (dir == 2) ny++;
         else if (dir == 3) nx--;
 
-        if (nx <= 0 || nx >= WIDTH - 1 || ny <= 0 || ny >= HEIGHT - 1) {
-            return false;
-        }
+        if (is_wall(nx, ny)) return false;
         x = nx;
         y = ny;
         return true;
@@ -124,7 +145,7 @@ public:
             else if (d == 2) cy++;
             else if (d == 3) cx--;
             dist++;
-            if (cx <= 0 || cx >= WIDTH - 1 || cy <= 0 || cy >= HEIGHT - 1) break;
+            if (is_wall(cx, cy)) break;
         }
         return std::max(0.0f, 1.0f - static_cast<float>(dist) / 6.0f);
     }
@@ -143,10 +164,13 @@ public:
 };
 
 struct BrainConfig {
-    bool stdp_enabled    = true;
-    bool sensory_enabled = true;
-    uint32_t brain_seed  = 42;
-    uint32_t world_seed  = 1337;
+    bool stdp_enabled       = true;
+    bool sensory_enabled    = true;
+    bool obstacles_enabled  = true;
+    bool replay_enabled     = true;
+    float learning_rate     = 0.35f;
+    uint32_t brain_seed     = 42;
+    uint32_t world_seed     = 1337;
 };
 
 struct LayerStats {
@@ -157,6 +181,7 @@ struct LayerStats {
     uint64_t l23_i     = 0;
     uint64_t l56_motor = 0;
     uint64_t l56_wta   = 0;
+    uint64_t swr_replays = 0;
     size_t max_ring_slot = 0;
 };
 
@@ -165,7 +190,7 @@ private:
     // Exact 2,000-neuron laminar cortical microcircuit (100% active & connected)
     static constexpr size_t NUM_NEURONS    = 2000;
 
-    // Thalamus (250): 6 sensory channels covering walls & target bearing
+    // Thalamus (250): 6 sensory channels covering walls/obstacles & target bearing
     static constexpr size_t THALAMUS_START = 0;
     static constexpr size_t THALAMUS_COUNT = 250;
     //   [0..39]    wall_left    (40)
@@ -198,6 +223,7 @@ private:
     static constexpr size_t L56_COUNT      = 400;
 
     static constexpr size_t RING_SIZE      = 16;
+    static constexpr size_t MAX_EPISODES   = 128;
 
     // Biophysical LIF constants
     static constexpr float V_REST          = -70.0f;
@@ -213,7 +239,6 @@ private:
     static constexpr float TRACE_DECAY     = 0.86f;
     static constexpr float PRE_TRACE_DECAY = 0.82f;
     static constexpr float POST_TRACE_DECAY= 0.82f;
-    static constexpr float LEARNING_RATE   = 0.35f;
 
     std::vector<float> v_mem;
     std::vector<float> v_th;
@@ -229,13 +254,21 @@ private:
     std::vector<std::vector<uint32_t>> outgoing_plastic;
     std::vector<std::vector<uint32_t>> incoming_plastic;
 
-    // Sparse active-trace list so R-STDP stays strictly event-driven & O(active)
+    // Sparse active-trace list (event-driven O(active))
     std::vector<uint32_t> active_traces;
     std::vector<uint8_t> trace_active_flag;
 
     // Axonal delay rings storing weighted SpikeEvents
     std::vector<std::vector<SpikeEvent>> delay_rings;
     size_t ring_idx = 0;
+
+    // Hippocampal Episodic Memory Buffer (CA3/CA1) & Offline SWR Replay state
+    std::vector<EpisodicMemory> hippocampus;
+    size_t hippo_write_idx = 0;
+    bool sleep_mode = false;
+    int swr_phase_ticks = 0;      // Countdown inside an active Sharp-Wave Ripple episode
+    int swr_active_ep   = -1;     // Currently replaying episodic memory index
+    float last_sensory_channels[6] = {0, 0, 0, 0, 0, 0};
 
     BrainConfig cfg;
     Chemistry chem;
@@ -250,7 +283,7 @@ private:
     float theta_phase = 0.0f;
     float gamma_phase = 0.0f;
 
-    // Homeostatic action-rate tracker (prevents motor pool collapse)
+    // Homeostatic action-rate tracker
     float motor_rate_ema[3] = {0.33f, 0.33f, 0.33f};
 
     std::mt19937 rng;
@@ -269,13 +302,78 @@ private:
         }
     }
 
+    void inject_thalamic_channels(const float ch[6]) {
+        for (size_t i = 0;   i < 40;  ++i) v_mem[THALAMUS_START + i] += ch[0];
+        for (size_t i = 40;  i < 80;  ++i) v_mem[THALAMUS_START + i] += ch[1];
+        for (size_t i = 80;  i < 120; ++i) v_mem[THALAMUS_START + i] += ch[2];
+        for (size_t i = 120; i < 165; ++i) v_mem[THALAMUS_START + i] += ch[3];
+        for (size_t i = 165; i < 205; ++i) v_mem[THALAMUS_START + i] += ch[4];
+        for (size_t i = 205; i < 250; ++i) v_mem[THALAMUS_START + i] += ch[5];
+    }
+
+    void encode_episode(const float ch[6], uint8_t motor_pool, float rpe) {
+        float sal = std::abs(rpe);
+        if (sal < 0.22f) return; // Only salient / surprising experiences enter episodic buffer
+        EpisodicMemory ep;
+        for (int k = 0; k < 6; ++k) ep.sensory[k] = ch[k];
+        ep.motor_pool = motor_pool;
+        ep.rpe = rpe;
+        ep.salience = sal;
+        ep.replay_count = 0;
+        if (hippocampus.size() < MAX_EPISODES) {
+            hippocampus.push_back(ep);
+        } else {
+            hippocampus[hippo_write_idx] = ep;
+            hippo_write_idx = (hippo_write_idx + 1) % MAX_EPISODES;
+        }
+    }
+
+    int sample_salient_episode() {
+        if (hippocampus.empty()) return -1;
+        // Salience-weighted sampling (prioritized hippocampal replay, slightly favoring less-replayed items)
+        float total_w = 0.0f;
+        for (const auto& ep : hippocampus) {
+            total_w += ep.salience / (1.0f + 0.08f * static_cast<float>(ep.replay_count));
+        }
+        if (total_w <= 0.0f) return 0;
+        std::uniform_real_distribution<float> u(0.0f, total_w);
+        float pick = u(rng);
+        float acc = 0.0f;
+        for (size_t i = 0; i < hippocampus.size(); ++i) {
+            acc += hippocampus[i].salience / (1.0f + 0.08f * static_cast<float>(hippocampus[i].replay_count));
+            if (acc >= pick) return static_cast<int>(i);
+        }
+        return static_cast<int>(hippocampus.size() - 1);
+    }
+
+    void apply_rstdp_to_pool(size_t target_pool, float rpe, float lr_scale = 1.0f) {
+        if (!cfg.stdp_enabled || std::abs(rpe) <= 0.01f) return;
+        size_t win_start = L56_START + target_pool * POOL_SIZE;
+        size_t win_end   = win_start + POOL_SIZE;
+        float eff_lr = cfg.learning_rate * lr_scale;
+        for (uint32_t s_idx : active_traces) {
+            auto& ps = plastic_synapses[s_idx];
+            if (ps.post_id >= win_start && ps.post_id < win_end) {
+                float delta = eff_lr * rpe * ps.trace;
+                if (delta > 0.0f) {
+                    ps.weight += delta * (W_MAX - ps.weight) / W_MAX;
+                } else {
+                    ps.weight += delta * (ps.weight - W_MIN) / W_MAX;
+                }
+                ps.weight = std::clamp(ps.weight, W_MIN, W_MAX);
+            }
+            ps.trace *= 0.20f;
+        }
+    }
+
 public:
     AnimatWorld world;
     std::string last_action = "WAIT";
     size_t last_tick_spikes = 0;
 
     explicit LivingAnimatBrain(BrainConfig config = {})
-        : cfg(config), rng(config.brain_seed), noise(0.0f, 0.85f), world(config.world_seed) {
+        : cfg(config), rng(config.brain_seed), noise(0.0f, 0.85f),
+          world(config.world_seed, config.obstacles_enabled) {
         v_mem.resize(NUM_NEURONS, V_REST);
         v_th.resize(NUM_NEURONS, V_TH_BASE);
         refractory.resize(NUM_NEURONS, 0);
@@ -285,8 +383,9 @@ public:
         outgoing_plastic.resize(NUM_NEURONS);
         incoming_plastic.resize(NUM_NEURONS);
         delay_rings.resize(RING_SIZE);
+        hippocampus.reserve(MAX_EPISODES);
 
-        // Desynchronize initial membrane potentials to avoid artificial tick-1 burst avalanches
+        // Desynchronize initial membrane potentials to prevent tick-1 burst avalanches
         std::uniform_real_distribution<float> v_init(-72.0f, -63.0f);
         for (size_t i = 0; i < NUM_NEURONS; ++i) {
             v_mem[i] = v_init(rng);
@@ -298,17 +397,41 @@ public:
         active_traces.reserve(4096);
     }
 
+    void set_stdp_enabled(bool enabled)    { cfg.stdp_enabled = enabled; }
+    void set_sensory_enabled(bool enabled) { cfg.sensory_enabled = enabled; }
+    void set_replay_enabled(bool enabled)  { cfg.replay_enabled = enabled; }
+    void set_sleep_mode(bool sleep) {
+        sleep_mode = sleep;
+        swr_phase_ticks = 0;
+        swr_active_ep = -1;
+        for (int m = 0; m < 3; ++m) motor_activity[m] = 0.0f;
+    }
+    bool is_sleep_mode() const { return sleep_mode; }
+    size_t get_episode_count() const { return hippocampus.size(); }
+
+    void reset_metrics_and_world(uint32_t new_world_seed) {
+        chem.target_hits = 0;
+        chem.wall_crashes = 0;
+        chem.total_actions = 0;
+        chem.ticks_since_reward = 0;
+        chem.dopamine = Chemistry::BASELINE_DA;
+        chem.gaba = Chemistry::BASELINE_GABA;
+        tick_count = 0;
+        stats = LayerStats{};
+        world = AnimatWorld(new_world_seed, cfg.obstacles_enabled);
+        for (int m = 0; m < 3; ++m) motor_activity[m] = 0.0f;
+    }
+
     void build_connectome() {
         std::uniform_int_distribution<uint32_t> l4_e_dist(L4_START, L4_I_START - 1);
         std::uniform_int_distribution<uint32_t> l4_i_dist(L4_I_START, L4_START + L4_COUNT - 1);
         std::uniform_int_distribution<uint32_t> l23_e_dist(L23_START, L23_I_START - 1);
         std::uniform_int_distribution<uint32_t> l23_i_dist(L23_I_START, L23_START + L23_COUNT - 1);
-        std::uniform_int_distribution<uint8_t> d_short(1, 2);
         std::uniform_int_distribution<uint8_t> d_rec(1, 3);
         std::uniform_real_distribution<float> w_rec_e(0.25f, 0.55f);
         std::uniform_real_distribution<float> w_plast_init(0.70f, 1.00f);
 
-        // 1. Thalamus -> L4 (6 cortical sensory columns + global L4 E/I normalization)
+        // 1. Thalamus -> L4 (6 cortical sensory columns + GABAergic contrast normalization)
         const size_t thal_bounds[7] = {0, 40, 80, 120, 165, 205, 250};
         for (size_t g = 0; g < 6; ++g) {
             size_t t0 = THALAMUS_START + thal_bounds[g];
@@ -328,7 +451,6 @@ public:
                 }
             }
         }
-        // L4 GABAergic inhibition suppresses background noise and sharpens active sensory columns
         for (size_t i = L4_I_START; i < L4_START + L4_COUNT; ++i) {
             for (int c = 0; c < 20; ++c) {
                 fixed_synapses[i].push_back({l4_e_dist(rng), -2.0f, 1});
@@ -353,8 +475,6 @@ public:
                     fixed_synapses[i].push_back({l23_i_dist(rng), 1.8f, 1});
                 }
             }
-
-            // Local intra-column recurrence keeps sensory representations sharp (avoids global smearing)
             for (size_t i = l23_col_start; i < l23_col_end; ++i) {
                 for (int c = 0; c < 6; ++c) {
                     fixed_synapses[i].push_back({l23_col_dist(rng), w_rec_e(rng), d_rec(rng)});
@@ -367,8 +487,6 @@ public:
                 }
             }
         }
-
-        // L2/3 GABAergic interneurons enforce sparse asynchronous irregular (AI) balance
         for (size_t i = L23_I_START; i < L23_START + L23_COUNT; ++i) {
             for (int c = 0; c < 30; ++c) {
                 fixed_synapses[i].push_back({l23_e_dist(rng), -2.4f, 1});
@@ -379,7 +497,7 @@ public:
         }
 
         // 3. Plastic R-STDP pathway: L2/3 E (800) -> L5/6 3 motor pools (3 x 100)
-        // Completely symmetric random initialization across all 3 pools (ZERO initial action bias).
+        // Completely symmetric random initialization across all 3 pools (ZERO initial bias).
         plastic_synapses.reserve(L23_E_COUNT * 18);
         for (size_t i = L23_START; i < L23_I_START; ++i) {
             for (size_t m = 0; m < 3; ++m) {
@@ -404,7 +522,6 @@ public:
         }
 
         // 4. L5/6 cross-pool Winner-Take-All (WTA) lateral inhibition (all 400 L5/6 neurons active)
-        // Each motor pool m excites inhibitory sub-pool m, which suppresses the two rival pools.
         const size_t i_bounds[4] = {0, 33, 66, 100};
         for (size_t m = 0; m < 3; ++m) {
             size_t p_start = L56_START + m * POOL_SIZE;
@@ -449,6 +566,7 @@ public:
         bytes += plastic_synapses.capacity() * sizeof(PlasticSynapse);
         bytes += active_traces.capacity() * sizeof(uint32_t);
         bytes += trace_active_flag.capacity() * sizeof(uint8_t);
+        bytes += hippocampus.capacity() * sizeof(EpisodicMemory);
         for (const auto& v : fixed_synapses)   bytes += sizeof(v) + v.capacity() * sizeof(Synapse);
         for (const auto& v : outgoing_plastic) bytes += sizeof(v) + v.capacity() * sizeof(uint32_t);
         for (const auto& v : incoming_plastic) bytes += sizeof(v) + v.capacity() * sizeof(uint32_t);
@@ -518,31 +636,53 @@ public:
         // 2. Endogenous theta (0.08 rad/tick) + gamma (0.35 rad/tick) cortical rhythm
         theta_phase += 0.08f;
         gamma_phase += 0.35f;
-        float cortical_rhythm = 0.55f * std::sin(theta_phase) + 0.30f * std::sin(gamma_phase);
+        float theta_sin = std::sin(theta_phase);
+        float gamma_sin = std::sin(gamma_phase);
+        float cortical_rhythm = 0.55f * theta_sin + 0.30f * gamma_sin;
 
-        // 3. Sensory encoding into ALL 250 Thalamus neurons (ZERO direct injection into L5/6!)
-        if (cfg.sensory_enabled) {
+        // 3. Sensory Input (Awake) OR Offline Hippocampal Sharp-Wave Ripple Reactivation (Sleep/Think)
+        if (!sleep_mode && cfg.sensory_enabled) {
             float wall_left    = world.get_ray_distance(3);
             float wall_front   = world.get_ray_distance(0);
             float wall_right   = world.get_ray_distance(1);
             float target_angle = world.get_target_angle();
 
-            // Imminent wall proximity channels (dist == 1 -> ray = 0.833)
-            float wl_in = (wall_left  >= 0.75f) ? 8.5f : 0.0f;
-            float wf_in = (wall_front >= 0.75f) ? 11.5f : 0.0f;
-            float wr_in = (wall_right >= 0.75f) ? 8.5f : 0.0f;
+            // Imminent wall / interior-obstacle proximity channels (dist == 1 -> ray = 0.833)
+            last_sensory_channels[0] = (wall_left  >= 0.75f) ? 8.5f : 0.0f;
+            last_sensory_channels[1] = (wall_front >= 0.75f) ? 13.0f : 0.0f;
+            last_sensory_channels[2] = (wall_right >= 0.75f) ? 8.5f : 0.0f;
 
-            // Target bearing population channels (crisp angular receptive fields)
-            float t_left  = (target_angle < -0.26f) ? 9.5f : 0.0f;
-            float t_front = (std::abs(target_angle) <= 0.28f) ? 9.5f : 0.0f;
-            float t_right = (target_angle >  0.26f) ? 9.5f : 0.0f;
+            // Target bearing population channels
+            last_sensory_channels[3] = (target_angle < -0.26f) ? 9.5f : 0.0f;
+            last_sensory_channels[4] = (std::abs(target_angle) <= 0.28f) ? 9.5f : 0.0f;
+            last_sensory_channels[5] = (target_angle >  0.26f) ? 9.5f : 0.0f;
 
-            for (size_t i = 0;   i < 40;  ++i) v_mem[THALAMUS_START + i] += wl_in;
-            for (size_t i = 40;  i < 80;  ++i) v_mem[THALAMUS_START + i] += wf_in;
-            for (size_t i = 80;  i < 120; ++i) v_mem[THALAMUS_START + i] += wr_in;
-            for (size_t i = 120; i < 165; ++i) v_mem[THALAMUS_START + i] += t_left;
-            for (size_t i = 165; i < 205; ++i) v_mem[THALAMUS_START + i] += t_front;
-            for (size_t i = 205; i < 250; ++i) v_mem[THALAMUS_START + i] += t_right;
+            inject_thalamic_channels(last_sensory_channels);
+        } else if (sleep_mode && cfg.replay_enabled && !hippocampus.empty()) {
+            // ZERO external sensory input! Endogenous theta/gamma ripples trigger internal replay.
+            if (swr_phase_ticks == 0 && (tick_count % 10 == 0)) {
+                swr_active_ep = sample_salient_episode();
+                if (swr_active_ep >= 0) {
+                    swr_phase_ticks = 6; // 6-tick cortical ripple wave (Thal -> L4 -> L2/3 -> L5/6)
+                    hippocampus[swr_active_ep].replay_count++;
+                    stats.swr_replays++;
+                    last_action = "\033[1;35mSWR REPLAY\033[0m";
+                }
+            }
+            if (swr_phase_ticks > 0 && swr_active_ep >= 0) {
+                const auto& ep = hippocampus[swr_active_ep];
+                if (swr_phase_ticks >= 4) {
+                    // Reactivate stored sensory engram into Thalamus -> flows through real L4 & L2/3!
+                    inject_thalamic_channels(ep.sensory);
+                }
+                if (swr_phase_ticks == 2) {
+                    // Gently cue the recollected motor ensemble so causal L2/3 -> L5/6 traces form
+                    size_t p_start = L56_START + static_cast<size_t>(ep.motor_pool) * POOL_SIZE;
+                    for (size_t i = p_start; i < p_start + POOL_SIZE; ++i) {
+                        v_mem[i] += 5.5f;
+                    }
+                }
+            }
         }
 
         // 4. Deliver weighted axonal spike events for the current delay slot
@@ -558,8 +698,7 @@ public:
         current_spikers.reserve(128);
         size_t motor_spikes[3] = {0, 0, 0};
 
-        // Homeostatic exploration noise increases gently if no reward arrived recently
-        float exploration_gain = (chem.ticks_since_reward > 50) ? 1.6f : 1.0f;
+        float exploration_gain = (!sleep_mode && chem.ticks_since_reward > 50) ? 2.0f : 1.0f;
 
         for (size_t i = 0; i < NUM_NEURONS; ++i) {
             if (refractory[i] > 0) {
@@ -570,12 +709,14 @@ public:
             float n_noise = noise(rng);
             float tonic = 0.0f;
             if (i >= L23_START && i < L23_I_START) {
-                // Sub-threshold tonic drive places L2/3 at edge of threshold for sparse spontaneous AI activity
                 tonic = 0.78f;
             } else if (i >= L56_START && i < L56_MOTOR_END) {
                 size_t m = (i - L56_START) / POOL_SIZE;
-                float underuse_boost = std::max(0.0f, 0.22f - motor_rate_ema[m]) * 2.8f;
-                tonic = 0.65f + underuse_boost;
+                // Homeostatic motor-pool balance + boredom/arousal fatigue breaks limit-cycle oscillations
+                float underuse_boost = sleep_mode ? 0.0f : (std::max(0.0f, 0.26f - motor_rate_ema[m]) * 3.5f);
+                float boredom_fatigue = (!sleep_mode && chem.ticks_since_reward > 65)
+                    ? -std::max(0.0f, motor_rate_ema[m] - 0.35f) * 3.2f : 0.0f;
+                tonic = 0.65f + underuse_boost + boredom_fatigue;
                 n_noise *= exploration_gain;
             }
 
@@ -603,12 +744,10 @@ public:
                     stats.l56_wta++;
                 }
 
-                // Propagate weighted fixed spikes
                 for (const auto& syn : fixed_synapses[i]) {
                     size_t slot = (ring_idx + syn.delay_ticks) % RING_SIZE;
                     delay_rings[slot].push_back({syn.target_id, syn.weight});
                 }
-                // Propagate weighted plastic spikes
                 for (uint32_t s_idx : outgoing_plastic[i]) {
                     const auto& ps = plastic_synapses[s_idx];
                     size_t slot = (ring_idx + ps.delay_ticks) % RING_SIZE;
@@ -621,13 +760,12 @@ public:
 
         last_tick_spikes = current_spikers.size();
 
-        // 6. Causal Pair-Based STDP Eligibility Trace Update (sparse, event-driven)
+        // 6. Causal Pair-Based STDP Eligibility Trace Update (active both awake & during offline replay!)
         for (uint32_t id : current_spikers) {
             x_pre[id]  += 1.0f;
             y_post[id] += 1.0f;
 
             if (cfg.stdp_enabled) {
-                // Pre-spike after post-spike -> mild anti-causal LTD trace
                 for (uint32_t s_idx : outgoing_plastic[id]) {
                     auto& ps = plastic_synapses[s_idx];
                     if (y_post[ps.post_id] > 0.05f) {
@@ -635,7 +773,6 @@ public:
                         mark_trace_active(s_idx);
                     }
                 }
-                // Post-spike after pre-spike -> strong CAUSAL LTP eligibility trace
                 for (uint32_t s_idx : incoming_plastic[id]) {
                     auto& ps = plastic_synapses[s_idx];
                     if (x_pre[ps.pre_id] > 0.05f) {
@@ -646,111 +783,124 @@ public:
             }
         }
 
-        // 7. Pure Cortical Motor Decoding (Winner-Take-All over L5/6 motor pools)
-        for (int m = 0; m < 3; ++m) {
-            motor_activity[m] = motor_activity[m] * 0.60f + static_cast<float>(motor_spikes[m]);
-        }
-
-        int winner_action = -1;
-        if (cfg.sensory_enabled && action_cooldown == 0) {
-            float best_val = 4.5f;
-            for (int m = 0; m < 3; ++m) {
-                if (motor_activity[m] > best_val) {
-                    best_val = motor_activity[m];
-                    winner_action = m;
+        // 7A. Offline SWR Consolidation Commit (body does NOT move; weights consolidate purely internally)
+        if (sleep_mode) {
+            if (swr_phase_ticks > 0 && swr_active_ep >= 0) {
+                swr_phase_ticks--;
+                if (swr_phase_ticks == 0) {
+                    const auto& ep = hippocampus[swr_active_ep];
+                    chem.dopamine = std::clamp(Chemistry::BASELINE_DA + ep.rpe * 0.75f, 0.05f, 2.1f);
+                    apply_rstdp_to_pool(ep.motor_pool, ep.rpe, 1.35f);
+                    swr_active_ep = -1;
+                    for (size_t i = L56_START; i < L56_MOTOR_END; ++i) {
+                        v_mem[i] = -74.0f;
+                        refractory[i] = 2;
+                    }
                 }
             }
-        }
-
-        float immediate_rpe = 0.0f;
-
-        if (winner_action != -1) {
-            chem.total_actions++;
-            action_cooldown = 4;
-
+        } else {
+            // 7B. Awake Pure Cortical Motor Decoding (Winner-Take-All over L5/6 motor pools)
             for (int m = 0; m < 3; ++m) {
-                motor_rate_ema[m] = motor_rate_ema[m] * 0.96f + ((m == winner_action) ? 0.04f : 0.0f);
-                motor_activity[m] = 0.0f;
+                motor_activity[m] = motor_activity[m] * 0.60f + static_cast<float>(motor_spikes[m]);
             }
 
-            float prev_dist  = world.get_target_distance();
-            float prev_angle = std::abs(world.get_target_angle());
-
-            if (winner_action == 0) {
-                last_action = "FORWARD";
-                bool ok = world.move_forward();
-                if (!ok) {
-                    chem.wall_crashes++;
-                    chem.gaba = std::min(0.60f, chem.gaba + 0.30f);
-                    immediate_rpe = -1.10f;
-                    last_action = "\033[1;31mCRASH!\033[0m";
+            int winner_action = -1;
+            if (cfg.sensory_enabled && action_cooldown == 0) {
+                float best_val = 4.5f;
+                for (int m = 0; m < 3; ++m) {
+                    if (motor_activity[m] > best_val) {
+                        best_val = motor_activity[m];
+                        winner_action = m;
+                    }
                 }
-            } else if (winner_action == 1) {
-                last_action = "TURN LEFT";
-                world.turn_left();
-            } else {
-                last_action = "TURN RIGHT";
-                world.turn_right();
             }
 
-            if (world.check_target()) {
-                chem.target_hits++;
-                chem.ticks_since_reward = 0;
-                immediate_rpe = +1.80f;
-                last_action = "\033[1;32mTARGET FOUND!\033[0m";
-            } else if (immediate_rpe == 0.0f) {
-                float new_dist  = world.get_target_distance();
-                float new_angle = std::abs(world.get_target_angle());
-                float dist_delta  = prev_dist - new_dist;
-                float angle_delta = prev_angle - new_angle;
+            if (winner_action != -1) {
+                chem.total_actions++;
+                action_cooldown = 4;
+
+                for (int m = 0; m < 3; ++m) {
+                    motor_rate_ema[m] = motor_rate_ema[m] * 0.96f + ((m == winner_action) ? 0.04f : 0.0f);
+                    motor_activity[m] = 0.0f;
+                }
+
+                float prev_dist  = world.get_target_distance();
+                float prev_angle = std::abs(world.get_target_angle());
+                float prev_wl    = world.get_ray_distance(3);
+                float prev_wf    = world.get_ray_distance(0);
+                float prev_wr    = world.get_ray_distance(1);
+                float immediate_rpe = 0.0f;
 
                 if (winner_action == 0) {
-                    // Reward moving closer when facing target; penalize moving forward when off-axis
-                    if (prev_angle > 0.26f) {
-                        immediate_rpe = std::min(-0.25f, dist_delta * 0.75f);
-                    } else {
-                        immediate_rpe = std::clamp(dist_delta * 0.85f, -0.65f, 0.65f);
+                    last_action = "FORWARD";
+                    bool ok = world.move_forward();
+                    if (!ok) {
+                        chem.wall_crashes++;
+                        chem.gaba = std::min(0.60f, chem.gaba + 0.30f);
+                        immediate_rpe = -1.35f;
+                        last_action = "\033[1;31mCRASH!\033[0m";
                     }
+                } else if (winner_action == 1) {
+                    last_action = "TURN LEFT";
+                    world.turn_left();
                 } else {
-                    if (prev_angle <= 0.26f) {
-                        immediate_rpe = -0.45f; // Already aligned with target
-                    } else {
-                        immediate_rpe = std::clamp(angle_delta * 1.15f, -0.60f, 0.65f);
-                    }
+                    last_action = "TURN RIGHT";
+                    world.turn_right();
                 }
-            }
 
-            chem.dopamine = std::clamp(Chemistry::BASELINE_DA + immediate_rpe, 0.02f, 2.30f);
+                if (world.check_target()) {
+                    chem.target_hits++;
+                    chem.ticks_since_reward = 0;
+                    immediate_rpe = +1.80f;
+                    last_action = "\033[1;32mTARGET FOUND!\033[0m";
+                } else if (immediate_rpe == 0.0f) {
+                    float new_dist  = world.get_target_distance();
+                    float new_angle = std::abs(world.get_target_angle());
+                    float new_wf    = world.get_ray_distance(0);
+                    float dist_delta  = prev_dist - new_dist;
+                    float angle_delta = prev_angle - new_angle;
+                    bool hugging_wall = (prev_wl >= 0.75f || prev_wr >= 0.75f);
 
-            // Apply crisp three-factor R-STDP immediately to the traces that caused this action!
-            // Restrict credit specifically to the winning motor pool (temporal credit assignment).
-            if (cfg.stdp_enabled && std::abs(immediate_rpe) > 0.01f) {
-                size_t win_start = L56_START + static_cast<size_t>(winner_action) * POOL_SIZE;
-                size_t win_end   = win_start + POOL_SIZE;
-                for (uint32_t s_idx : active_traces) {
-                    auto& ps = plastic_synapses[s_idx];
-                    if (ps.post_id >= win_start && ps.post_id < win_end) {
-                        float delta = LEARNING_RATE * immediate_rpe * ps.trace;
-                        if (delta > 0.0f) {
-                            ps.weight += delta * (W_MAX - ps.weight) / W_MAX;
+                    if (winner_action == 0) {
+                        if (hugging_wall && prev_wf < 0.75f) {
+                            // Moving along a barrier clears obstacles rather than oscillating behind them
+                            immediate_rpe = std::max(0.28f, std::clamp(dist_delta * 0.85f, -0.40f, 0.65f));
+                        } else if (prev_angle > 0.26f) {
+                            immediate_rpe = std::min(-0.25f, dist_delta * 0.75f);
                         } else {
-                            ps.weight += delta * (ps.weight - W_MIN) / W_MAX;
+                            immediate_rpe = std::clamp(dist_delta * 0.85f, -0.65f, 0.65f);
                         }
-                        ps.weight = std::clamp(ps.weight, W_MIN, W_MAX);
+                    } else {
+                        // Never reward turning nose-first into an immediate obstacle
+                        if (new_wf >= 0.75f) {
+                            immediate_rpe = -0.35f;
+                        } else if (prev_wf >= 0.75f && new_wf < 0.75f) {
+                            immediate_rpe = +0.55f;
+                        } else if (prev_angle <= 0.26f) {
+                            immediate_rpe = -0.45f;
+                        } else {
+                            immediate_rpe = std::clamp(angle_delta * 1.15f, -0.60f, 0.65f);
+                        }
                     }
-                    // Attenuate traces after credit assignment so the next sensory state starts clean
-                    ps.trace *= 0.20f;
                 }
-            }
 
-            // Post-movement motor pool refractory reset
-            for (size_t i = L56_START; i < L56_MOTOR_END; ++i) {
-                v_mem[i] = -74.0f;
-                refractory[i] = 3;
+                chem.dopamine = std::clamp(Chemistry::BASELINE_DA + immediate_rpe, 0.02f, 2.30f);
+
+                // Encode salient experience into Hippocampus for future offline replay
+                encode_episode(last_sensory_channels, static_cast<uint8_t>(winner_action), immediate_rpe);
+
+                // Online cortical R-STDP update
+                apply_rstdp_to_pool(static_cast<size_t>(winner_action), immediate_rpe, 1.0f);
+
+                // Post-movement motor pool refractory reset
+                for (size_t i = L56_START; i < L56_MOTOR_END; ++i) {
+                    v_mem[i] = -74.0f;
+                    refractory[i] = 3;
+                }
             }
         }
 
-        // 8. Sparse trace decay (O(active_traces), never scans idle synapses)
+        // 8. Sparse trace decay (O(active_traces))
         if (cfg.stdp_enabled && !active_traces.empty()) {
             size_t write_pos = 0;
             for (size_t k = 0; k < active_traces.size(); ++k) {
@@ -775,7 +925,7 @@ public:
 
     void render() const {
         std::cout << "\033[H\033[J";
-        std::cout << "=== 2D LAMINAR CORTEX ANIMAT (PURE R-STDP SNN) ===\n";
+        std::cout << "=== 2D LAMINAR CORTEX ANIMAT (R-STDP + HIPPOCAMPAL REPLAY) ===\n";
         double avg_ticks = chem.target_hits ? static_cast<double>(tick_count) / chem.target_hits : 0.0;
         double crash_pct = chem.total_actions ? (100.0 * chem.wall_crashes / chem.total_actions) : 0.0;
         std::cout << "Tick: " << std::setw(6) << tick_count
@@ -783,7 +933,7 @@ public:
                   << " (" << std::fixed << std::setprecision(1) << avg_ticks << " t/hit)"
                   << " | Crash: " << chem.wall_crashes << " (" << std::setprecision(1) << crash_pct << "% act)"
                   << " | Dopa: " << std::setprecision(2) << chem.dopamine
-                  << " | Spikes: " << std::setw(3) << last_tick_spikes
+                  << " | Mem: " << hippocampus.size() << "/" << MAX_EPISODES
                   << " | " << last_action << "\n\n";
 
         char dir_char = '^';
@@ -793,7 +943,7 @@ public:
 
         for (int y = 0; y < world.HEIGHT; ++y) {
             for (int x = 0; x < world.WIDTH; ++x) {
-                if (x == 0 || x == world.WIDTH - 1 || y == 0 || y == world.HEIGHT - 1) {
+                if (world.is_wall(x, y)) {
                     std::cout << "# ";
                 } else if (x == world.x && y == world.y) {
                     std::cout << "\033[1;36m" << dir_char << "\033[0m ";
@@ -805,8 +955,9 @@ public:
             }
             std::cout << "\n";
         }
-        std::cout << "\nMode: " << (cfg.stdp_enabled ? "R-STDP ON (Pure SNN, Zero Hardcoded Guidance)" : "R-STDP OFF (Frozen Random Weights)")
-                  << "\nAnimat: '^, >, v, <' | Target: '$' | Wall: '#' | Exit: Ctrl+C\n" << std::flush;
+        std::cout << "\nMode: " << (sleep_mode ? "OFFLINE SLEEP/THINK (SWR Replay)" :
+                                   (cfg.stdp_enabled ? "AWAKE R-STDP ON" : "AWAKE FROZEN WEIGHTS"))
+                  << " | Controls: [s] Toggle Sleep/Think, [Ctrl+C] Exit\n" << std::flush;
     }
 };
 
@@ -915,13 +1066,110 @@ void print_metrics(const std::string& title, const RunMetrics& m, uint64_t ticks
     }
 }
 
+// Scientific Offline Consolidation Experiment:
+//   Phase A: Brief awake exploration (low online LR so cortex has only partially learned,
+//            while hippocampus rapidly encodes salient episodic memories — just like biological fast HC / slow cortex).
+//   Phase B: ZERO external sensory input (Sleep / Offline Thinking for 4,000 ticks).
+//            Brain A runs Hippocampal SWR Replay; Brain B sits idle (Replay OFF).
+//   Phase C: FROZEN-WEIGHT evaluation (R-STDP OFF!) on unseen targets (10,000 ticks)
+//            to isolate PURE offline cognitive gain from thinking without external data!
+void run_sleep_consolidation_test(int num_seeds = 5) {
+    const uint64_t AWAKE_TICKS = 1500;
+    const uint64_t SLEEP_TICKS = 4000;
+    const uint64_t EVAL_TICKS  = 10000;
+
+    std::cout << "=== OFFLINE SLEEP/THINK CONSOLIDATION TEST (" << num_seeds << " seeds) ===\n"
+              << "  Protocol: " << AWAKE_TICKS << "t brief awake -> " << SLEEP_TICKS
+              << "t ZERO-INPUT offline sleep -> " << EVAL_TICKS << "t FROZEN-WEIGHT eval\n\n";
+
+    double sum_hits_replay = 0, sum_hits_ctrl = 0;
+    double sum_crash_replay = 0, sum_crash_ctrl = 0;
+
+    for (int s = 0; s < num_seeds; ++s) {
+        BrainConfig cfg;
+        cfg.stdp_enabled      = true;
+        cfg.sensory_enabled   = true;
+        cfg.obstacles_enabled = true;
+        cfg.learning_rate     = 0.08f; // Slow cortical plasticity during brief awake exposure
+        cfg.brain_seed        = static_cast<uint32_t>(42 + s * 101);
+        cfg.world_seed        = static_cast<uint32_t>(1337 + s * 73);
+
+        // Phase A: Identical brief awake exploration
+        LivingAnimatBrain awake_brain(cfg);
+        for (uint64_t t = 0; t < AWAKE_TICKS; ++t) awake_brain.step();
+
+        // Clone identical post-awake state into Replay vs Control brains
+        LivingAnimatBrain brain_replay = awake_brain;
+        LivingAnimatBrain brain_ctrl   = awake_brain;
+
+        // Phase B: Offline period (ZERO external sensory input!)
+        brain_replay.set_sleep_mode(true);
+        brain_replay.set_replay_enabled(true);
+        brain_ctrl.set_sleep_mode(true);
+        brain_ctrl.set_replay_enabled(false);
+
+        for (uint64_t t = 0; t < SLEEP_TICKS; ++t) {
+            brain_replay.step();
+            brain_ctrl.step();
+        }
+        uint64_t replays_done = brain_replay.get_stats().swr_replays;
+
+        // Phase C: Wake up with FROZEN weights (stdp_enabled = false!) on unseen target sequence
+        uint32_t eval_seed = static_cast<uint32_t>(9001 + s * 37);
+        brain_replay.set_sleep_mode(false);
+        brain_replay.set_stdp_enabled(false);
+        brain_replay.reset_metrics_and_world(eval_seed);
+
+        brain_ctrl.set_sleep_mode(false);
+        brain_ctrl.set_stdp_enabled(false);
+        brain_ctrl.reset_metrics_and_world(eval_seed);
+
+        for (uint64_t t = 0; t < EVAL_TICKS; ++t) {
+            brain_replay.step();
+            brain_ctrl.step();
+        }
+
+        const auto& cr = brain_replay.get_chemistry();
+        const auto& cc = brain_ctrl.get_chemistry();
+        double pr = cr.total_actions ? (100.0 * cr.wall_crashes / cr.total_actions) : 0.0;
+        double pc = cc.total_actions ? (100.0 * cc.wall_crashes / cc.total_actions) : 0.0;
+
+        sum_hits_replay  += cr.target_hits;
+        sum_hits_ctrl    += cc.target_hits;
+        sum_crash_replay += pr;
+        sum_crash_ctrl   += pc;
+
+        std::cout << "  Seed " << (s + 1)
+                  << " (mem=" << awake_brain.get_episode_count() << ", SWR=" << replays_done << "): "
+                  << "SLEEP REPLAY Hits=" << std::setw(2) << cr.target_hits
+                  << " (Crash=" << std::fixed << std::setprecision(2) << pr << "% act)"
+                  << "  vs  NO-REPLAY CTRL Hits=" << std::setw(2) << cc.target_hits
+                  << " (Crash=" << pc << "% act)\n";
+
+        if (s == 0) {
+            std::cout << "\n  [Seed 1 Weight Matrix AFTER Zero-Input Offline Replay]:\n";
+            print_weight_matrix(brain_replay.get_weight_summary());
+        }
+    }
+
+    double mean_r = sum_hits_replay / num_seeds;
+    double mean_c = sum_hits_ctrl   / num_seeds;
+    std::cout << "  MEAN  : SLEEP REPLAY=" << std::fixed << std::setprecision(1) << mean_r
+              << " hits (Crash=" << std::setprecision(2) << (sum_crash_replay / num_seeds) << "% act)"
+              << "  vs  NO-REPLAY CTRL=" << std::setprecision(1) << mean_c
+              << " hits (Crash=" << std::setprecision(2) << (sum_crash_ctrl / num_seeds) << "% act)"
+              << "  -> " << (mean_c > 0.0 ? mean_r / mean_c : 0.0) << "x offline gain!\n\n";
+}
+
 int main(int argc, char** argv) {
-    bool benchmark_mode = false;
-    bool ablation_mode  = false;
-    bool multiseed_mode = false;
-    bool stdp_enabled   = true;
-    uint64_t ticks      = 20000;
-    int num_seeds       = 5;
+    bool benchmark_mode  = false;
+    bool ablation_mode   = false;
+    bool multiseed_mode  = false;
+    bool sleep_test_mode = false;
+    bool stdp_enabled    = true;
+    bool obstacles       = true;
+    uint64_t ticks       = 20000;
+    int num_seeds        = 5;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--benchmark") == 0) {
@@ -933,39 +1181,54 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--multiseed") == 0) {
             multiseed_mode = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') num_seeds = std::stoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--sleep-test") == 0) {
+            sleep_test_mode = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') num_seeds = std::stoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--no-stdp") == 0) {
             stdp_enabled = false;
+        } else if (std::strcmp(argv[i], "--open-arena") == 0) {
+            obstacles = false;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::cout << "Usage: ./animat_brain [--benchmark [ticks]] [--ablation [ticks]] [--multiseed [n]] [--no-stdp]\n";
+            std::cout << "Usage: ./animat_brain [--benchmark [ticks]] [--ablation [ticks]] "
+                      << "[--multiseed [n]] [--sleep-test [n]] [--no-stdp] [--open-arena]\n";
             return 0;
         }
+    }
+
+    if (sleep_test_mode) {
+        run_sleep_consolidation_test(num_seeds);
+        return 0;
     }
 
     if (benchmark_mode) {
         BrainConfig cfg;
         cfg.stdp_enabled = stdp_enabled;
+        cfg.obstacles_enabled = obstacles;
         auto m = run_headless(cfg, ticks);
-        print_metrics(stdp_enabled ? "PURE SNN (R-STDP ON)" : "FROZEN SNN (R-STDP OFF)", m, ticks, true);
+        print_metrics(stdp_enabled ? "PURE SNN (R-STDP ON, Obstacles)" : "FROZEN SNN (R-STDP OFF)", m, ticks, true);
         return 0;
     }
 
     if (ablation_mode) {
-        BrainConfig c_on;  c_on.stdp_enabled  = true;  c_on.sensory_enabled  = true;
-        BrainConfig c_off; c_off.stdp_enabled = false; c_off.sensory_enabled = true;
-        BrainConfig c_sp;  c_sp.stdp_enabled  = false; c_sp.sensory_enabled  = false;
+        BrainConfig c_on;  c_on.stdp_enabled  = true;  c_on.sensory_enabled  = true;  c_on.obstacles_enabled = obstacles;
+        BrainConfig c_off; c_off.stdp_enabled = false; c_off.sensory_enabled = true;  c_off.obstacles_enabled = obstacles;
+        BrainConfig c_sp;  c_sp.stdp_enabled  = false; c_sp.sensory_enabled  = false; c_sp.obstacles_enabled = obstacles;
 
-        print_metrics("1. PURE SNN (R-STDP ON, Zero Hardcoded Rules)", run_headless(c_on, ticks), ticks, true);
-        print_metrics("2. ABLATION: FROZEN WEIGHTS (R-STDP OFF)",       run_headless(c_off, ticks), ticks, false);
-        print_metrics("3. SPONTANEOUS ACTIVITY (No Sensory Input)",     run_headless(c_sp, 5000), 5000, false);
+        print_metrics("1. PURE SNN (R-STDP ON, Obstacles, Zero Hardcoded Rules)", run_headless(c_on, ticks), ticks, true);
+        print_metrics("2. ABLATION: FROZEN WEIGHTS (R-STDP OFF)",                 run_headless(c_off, ticks), ticks, false);
+        print_metrics("3. SPONTANEOUS ACTIVITY (No Sensory Input)",               run_headless(c_sp, 5000), 5000, false);
         return 0;
     }
 
     if (multiseed_mode) {
-        std::cout << "=== MULTI-SEED VALIDATION (" << num_seeds << " seeds x " << ticks << " ticks) ===\n";
+        std::cout << "=== MULTI-SEED VALIDATION (" << num_seeds << " seeds x " << ticks << " ticks, Obstacles="
+                  << (obstacles ? "ON" : "OFF") << ") ===\n";
         double sum_on = 0, sum_off = 0, sum_early = 0, sum_late = 0, sum_crash_pct = 0;
         for (int s = 0; s < num_seeds; ++s) {
-            BrainConfig c_on{true,  true, static_cast<uint32_t>(42 + s * 101), static_cast<uint32_t>(1337 + s * 73)};
-            BrainConfig c_off{false, true, static_cast<uint32_t>(42 + s * 101), static_cast<uint32_t>(1337 + s * 73)};
+            BrainConfig c_on;  c_on.stdp_enabled  = true;  c_on.obstacles_enabled  = obstacles;
+            c_on.brain_seed = static_cast<uint32_t>(42 + s * 101); c_on.world_seed = static_cast<uint32_t>(1337 + s * 73);
+            BrainConfig c_off = c_on; c_off.stdp_enabled = false;
+
             auto m_on  = run_headless(c_on, ticks);
             auto m_off = run_headless(c_off, ticks);
             double cp = m_on.actions ? (100.0 * m_on.crashes / m_on.actions) : 0.0;
@@ -990,12 +1253,16 @@ int main(int argc, char** argv) {
 
     BrainConfig cfg;
     cfg.stdp_enabled = stdp_enabled;
+    cfg.obstacles_enabled = obstacles;
     LivingAnimatBrain animat(cfg);
 
     while (true) {
         char c;
         ssize_t n = read(STDIN_FILENO, &c, 1);
-        if (n > 0 && c == 3) break;
+        if (n > 0) {
+            if (c == 3) break;
+            if (c == 's' || c == 'S') animat.set_sleep_mode(!animat.is_sleep_mode());
+        }
 
         animat.step();
 
