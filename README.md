@@ -1,6 +1,10 @@
-# Laminar Cortex 2D Animat
+# Laminar Cortex 2D Animat & NeuroEdge Bare-Metal SNN Core
 
-A single-file, zero-dependency C++17 spiking neural network (SNN) core driving an autonomous 2D animat in an obstacle-filled closed-loop environment—with **zero hardcoded navigation rules**, **three-factor R-STDP**, **predictive world modeling (`L5/6 → L4` surprise & NE meta-plasticity)**, **intrinsic zero-reward curiosity**, **live on-device reversal learning**, and **hippocampal Sharp-Wave Ripple (SWR) offline replay consolidation**.
+A zero-dependency C++17 spiking neural network (SNN) engine modeling a 2,000-neuron laminar cortical microcircuit (`Thalamus → L4 → L2/3 → L5/6`) with **zero hardcoded navigation rules**, **three-factor R-STDP**, **predictive world modeling (`L5/6 → L4` surprise & NE meta-plasticity)**, **intrinsic zero-reward curiosity**, **live on-device reversal learning**, and **hippocampal Sharp-Wave Ripple (SWR) offline replay consolidation**.
+
+Includes **two complete implementations**:
+1. **`neuroedge_core.hpp`** — Production-ready, header-only **bare-metal `Q16.16` fixed-point** engine (`415.45 KB` static SRAM, **0 heap allocations**, **0 FPU ops**, compiles with `-fno-exceptions -fno-rtti` for ESP32-S3 / ARM Cortex-M, **~95,900 ticks/sec**).
+2. **`animat_brain.cpp`** — Interactive single-file terminal simulation & floating-point reference (`~2.2 MB` RAM, live `[s]` Sleep/Replay, `[r]` Reverse `L↔R` Sensors, `[c]` Curiosity toggles).
 
 ## Architecture (2,000 Neurons — 100% Active & Connected)
 
@@ -13,62 +17,42 @@ A single-file, zero-dependency C++17 spiking neural network (SNN) core driving a
 | **Predictive World Model** | 126 w | Local `L5/6 → L4` delta rule | Predicts next sensory state; Prediction Error (PE) drives Locus Coeruleus NE meta-plasticity |
 | **Hippocampus (CA3/CA1)** | 128 engrams | Salience-prioritized ring | Stores surprising episodes and drives offline SWR replay when sensory input is cut |
 
-### Key Biophysical Mechanisms
-- **Weighted Axonal Delay Rings:** 16-slot circular spike queues propagate signed synaptic currents (`+w` excitatory, `-w` inhibitory) strictly on spike events.
-- **Causal Three-Factor R-STDP (`L2/3 E → L5/6`):** Pair-based pre/post traces modulated by phasic dopamine RPE relative to a neutral homeostatic baseline (`da_error = 0` at rest) with multiplicative soft bounds (`0` saturated synapses).
-- **Predictive Coding & Live Reversal Learning (`--reversal-test`):** When the environment breaks learned physics (e.g., Left ↔ Right sensors flipped mid-run), sensory Prediction Error spikes Locus Coeruleus norepinephrine (`ne_arousal`), dynamically boosting cortical plasticity so the SNN rewires itself on-device with zero reset.
-- **Intrinsic Zero-Reward Curiosity (`--curiosity-test`):** With external targets removed completely, spatial novelty + sensory surprise generate epistemic dopamine, driving autonomous exploration of ~95% of the obstacle map.
-- **Offline Sleep / Thinking Consolidation (`--sleep-test`):** With external sensory input cut (`sleep_mode`), endogenous theta/gamma oscillations trigger hippocampal SWR reactivations through the laminar cortex, consolidating weights with zero external data.
-
 ## Build & Run (Linux / macOS)
 
+### 1. Bare-Metal `Q16.16` Zero-Heap Verification Suite (`neuroedge_core.hpp`)
 ```bash
-g++ -O3 -std=c++17 animat_brain.cpp -o animat_brain
+g++ -O3 -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra neuroedge_bench.cpp -o neuroedge_bench
+./neuroedge_bench
+```
+
+### 2. Interactive Terminal Simulation & Float Reference (`animat_brain.cpp`)
+```bash
+g++ -O3 -std=c++17 -Wall -Wextra animat_brain.cpp -o animat_brain
 
 # Interactive 2D terminal simulation
 # Keys: [s] Sleep/Replay | [r] Reverse L<->R Sensors | [c] Curiosity Mode | [Ctrl+C] Exit
 ./animat_brain
 
-# Live Reversal Learning proof (5 seeds: L<->R sensor flip at tick 12k, zero reset)
+# Individual 5-seed scientific benchmarks
 ./animat_brain --reversal-test 5
-
-# Intrinsic Curiosity proof (5 seeds: ZERO external target/reward, map coverage)
 ./animat_brain --curiosity-test 5
-
-# Offline Zero-Input Sleep/Think Consolidation proof (5 seeds, frozen-weight wakeup eval)
 ./animat_brain --sleep-test 5
-
-# Side-by-side ablation & 5-seed obstacle validation
-./animat_brain --ablation 20000
 ./animat_brain --multiseed 5
 ```
 
-## Verified Benchmarks (Apple Silicon, `-O3 -std=c++17`)
+## Verified Benchmarks: Bare-Metal `Q16.16` vs Float Reference (Apple Silicon, `-O3`)
 
-### 1. Live Reversal Learning (`./animat_brain --reversal-test 5`)
-Trained `12,000t` in normal world → **instant `L ↔ R` sensor flip (zero reset)** → `18,000t` reversed world:
-
-| Condition (5-seed mean) | Post-Flip Hits (18k) | Final 6k Window Hits | Adaptation Gain |
-| :--- | :---: | :---: | :---: |
-| **Adaptive Predictive SNN (R-STDP + Surprise NE)** | **63.4** | **24.2** | **10.6×** (11.0× late) |
-| **Frozen Baseline (TinyML-style static weights)** | 6.0 | 2.2 | 1.0× |
-
-Seed 1 on-device synaptic self-rewiring (`L2/3 → L5/6` mean weights):
-- **Before flip:** `target_left → LEFT=1.34` (vs `RIGHT=0.93`) · `target_right → RIGHT=1.35` (vs `LEFT=0.85`)
-- **After flip (zero reset):** `target_left → RIGHT=1.54` (vs `LEFT=1.09`) · `target_right → LEFT=1.50` (vs `RIGHT=1.28`)
-
-### 2. Intrinsic Curiosity — Zero External Reward (`./animat_brain --curiosity-test 5`, 15,000 ticks)
-
-| Condition (5-seed mean) | Unique Obstacle Map Explored | Crash Rate (% actions) |
+| Metric / 5-Seed Cognitive Proof | Float Reference (`animat_brain.cpp`) | **Bare-Metal `Q16.16` (`neuroedge_core.hpp`)** |
 | :--- | :---: | :---: |
-| **Curiosity R-STDP (Novelty + Surprise)** | **95.4%** (`93.5%–97.0%`) | **1.41%** |
-| **Frozen Baseline (R-STDP OFF)** | 42.4% | 4.39% |
-
-### 3. Offline Zero-Input Sleep/Think Consolidation (`./animat_brain --sleep-test 5`)
-`1,500t` brief awake → `4,000t` **zero external input** sleep → `10,000t` **frozen-weight** eval on unseen targets:
-- **Hippocampal SWR Replay ON:** **19.4 hits** vs **No-Replay Control:** **6.8 hits** (**2.9× offline gain** with zero new data).
-
-- **Core Footprint & Speed:** ~2.2 MB RAM, ~37,000 ticks/sec headless, zero external libraries, zero saturated synapses.
+| **Static Memory Footprint** | ~2,270 KB (`2.22 MB`, heap vectors) | **`415.45 KB`** (`425,416 B` — fits ESP32-S3 512 KB SRAM) |
+| **Runtime Heap Allocations** | Dynamic (`std::vector`) | **`0` allocations** (verified via global `operator new` hook) |
+| **Arithmetic / MCU Flags** | IEEE-754 `float`, `std::sin/exp` | **100% Integer `Q16.16` + Sine LUT** (`-fno-exceptions -fno-rtti`) |
+| **Throughput (20k closed-loop)** | ~37,000 ticks/sec | **`95,890 ticks/sec`** (**2.6× faster**, `10.4 µs/tick`) |
+| **Obstacle Arena Online Learning (5 seeds)** | 61.2 vs 1.6 frozen (**38.2×**) | **73.8 vs 1.4 frozen (`52.7×` gain)** |
+| **Live Reversal Learning `L↔R` (5 seeds)** | 63.4 vs 6.0 frozen (**10.6×**) | **60.2 vs 5.0 frozen (`12.0×` gain)** |
+| **Zero-Reward Intrinsic Curiosity (5 seeds)** | **95.4%** vs 42.4% frozen | **95.6%** vs 45.8% frozen |
+| **Zero-Input Offline Sleep Replay (5 seeds)** | 19.4 vs 6.8 ctrl (**2.9×**) | **14.6 vs 3.4 ctrl (`4.3×` offline gain)** |
+| **Synaptic Saturation (floor / ceil)** | `0 / 0` | **`0 / 0`** |
 
 ## License
 

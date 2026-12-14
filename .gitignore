@@ -1,4 +1,5 @@
 animat_brain
+neuroedge_bench
 *.o
 *.out
 .DS_Store
