@@ -1,5 +1,6 @@
 animat_brain
 neuroedge_bench
+telecom_edge_poc
 *.o
 *.out
 .DS_Store
